@@ -58,9 +58,22 @@ Monitor:
 
 Global flags (before the command):
   --token-file FILE   API token file (mode 600). Without it: $DARTNODE_TOKEN,
-                      then $DARTCTL_TOKEN_FILE, then ~/.config/dartctl/token
+                      then $DARTCTL_TOKEN_FILE, then the rc file, then
+                      ~/.config/dartctl/token
   --api URL           API base (default https://api.dartnode.net/v1)
   --json              print raw JSON
+  --rc FILE           rc file (default $DARTCTLRC, then ~/.dartctlrc)
+  --no-rc             ignore the rc file
+
+Config:
+  config                                show effective settings (token as a fingerprint only)
+
+The rc file (mode 600) holds defaults, one "key = value" per line, # comments:
+  api_key = dnt_...          or: token_file = ~/dartnode_api_token
+  api = https://api.dartnode.net/v1
+  json = false
+  monitor_config = ~/.config/dartctl/monitor.json   used when --config is omitted
+Flags and environment variables override it.
 
 The token is never accepted as a command-line argument.
 `
@@ -70,6 +83,9 @@ type env struct {
 	jsonOut   bool
 	tokenFile string
 	apiBase   string
+	rcFile    string
+	noRC      bool
+	rc        *rcConfig
 	getenv    func(string) string
 }
 
@@ -84,6 +100,15 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	if len(rest) == 0 || rest[0] == "help" || rest[0] == "-h" || rest[0] == "--help" {
 		fmt.Fprint(stdout, usage)
 		return 0
+	}
+	if rest[0] != "version" {
+		if err := e.loadRC(); err != nil {
+			fmt.Fprintln(stderr, "dartctl:", err)
+			return 2
+		}
+		if e.rc != nil && e.rc.json {
+			e.jsonOut = true
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -120,16 +145,23 @@ func (e *env) globals(args []string) ([]string, error) {
 		switch {
 		case a == "--json":
 			e.jsonOut = true
-		case a == "--token-file" || a == "--api":
+		case a == "--no-rc":
+			e.noRC = true
+		case a == "--token-file" || a == "--api" || a == "--rc":
 			if i+1 >= len(args) {
 				return nil, fmt.Errorf("%s needs a value", a)
 			}
-			if a == "--token-file" {
+			switch a {
+			case "--token-file":
 				e.tokenFile = args[i+1]
-			} else {
+			case "--api":
 				e.apiBase = args[i+1]
+			default:
+				e.rcFile = args[i+1]
 			}
 			i++
+		case strings.HasPrefix(a, "--rc="):
+			e.rcFile = strings.TrimPrefix(a, "--rc=")
 		case strings.HasPrefix(a, "--token-file="):
 			e.tokenFile = strings.TrimPrefix(a, "--token-file=")
 		case strings.HasPrefix(a, "--api="):
@@ -148,33 +180,50 @@ func (e *env) globals(args []string) ([]string, error) {
 	return nil, nil
 }
 
-// client resolves the token: --token-file, then $DARTNODE_TOKEN, then
-// $DARTCTL_TOKEN_FILE, then ~/.config/dartctl/token. An explicit flag always wins,
-// so a stray environment variable can never redirect a change to another
-// account.
+// token resolves the API token and names its source: --token-file, then
+// $DARTNODE_TOKEN, then $DARTCTL_TOKEN_FILE, then the rc file (api_key or
+// token_file), then ~/.config/dartctl/token. An explicit flag always wins, so
+// a stray environment variable or rc file can never redirect a change to
+// another account.
+func (e *env) token() (tok, source string, err error) {
+	if e.tokenFile != "" {
+		return e.readToken(e.tokenFile, "--token-file")
+	}
+	if t := strings.TrimSpace(e.getenv("DARTNODE_TOKEN")); t != "" {
+		return t, "$DARTNODE_TOKEN", nil
+	}
+	if p := e.getenv("DARTCTL_TOKEN_FILE"); p != "" {
+		return e.readToken(p, "$DARTCTL_TOKEN_FILE")
+	}
+	if e.rc != nil {
+		if e.rc.apiKey != "" {
+			return e.rc.apiKey, "rc api_key", nil
+		}
+		if e.rc.tokenFile != "" {
+			return e.readToken(e.rc.tokenFile, "rc token_file")
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", "", err
+	}
+	return e.readToken(filepath.Join(home, ".config", "dartctl", "token"), "~/.config/dartctl/token")
+}
+
+func (e *env) readToken(path, source string) (string, string, error) {
+	tok, err := secretfile.Read(path)
+	if err != nil {
+		return "", source, fmt.Errorf("API token (%s): %w", source, err)
+	}
+	return tok, source, nil
+}
+
 func (e *env) client() (*api.Client, error) {
-	var tok string
-	if e.tokenFile == "" {
-		tok = strings.TrimSpace(e.getenv("DARTNODE_TOKEN"))
+	tok, _, err := e.token()
+	if err != nil {
+		return nil, err
 	}
-	if tok == "" {
-		path := e.tokenFile
-		if path == "" {
-			path = e.getenv("DARTCTL_TOKEN_FILE")
-		}
-		if path == "" {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return nil, err
-			}
-			path = filepath.Join(home, ".config", "dartctl", "token")
-		}
-		var err error
-		if tok, err = secretfile.Read(path); err != nil {
-			return nil, fmt.Errorf("API token: %w", err)
-		}
-	}
-	return api.New(e.apiBase, tok)
+	return api.New(e.effectiveAPI(), tok)
 }
 
 // flags parses a subcommand's flags anywhere among its arguments.
@@ -234,6 +283,8 @@ func (e *env) run(ctx context.Context, cmd string, args []string) error {
 	case "version":
 		fmt.Fprintln(e.out, "dartctl", Version)
 		return nil
+	case "config":
+		return e.showConfig()
 	case "account":
 		return e.raw(ctx, "/account", nil)
 	case "compute":

@@ -36,6 +36,9 @@ func (e *env) monitor(ctx context.Context, args []string) error {
 	if args[0] == "send-test" {
 		return e.sendTest(ctx, *secretFile, *target, *event)
 	}
+	if *cfgPath == "" && e.rc != nil {
+		*cfgPath = e.rc.monitorConfig
+	}
 	if *cfgPath == "" {
 		return usagef("usage: dartctl monitor %s --config FILE", args[0])
 	}

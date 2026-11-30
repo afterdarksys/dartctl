@@ -50,6 +50,24 @@ and stay in shell history.
 | Registering webhooks | add `webhooks.write`, ideally in a separate key used once |
 | Power, console, reinstall, deploy, rDNS | add only the scopes you will use |
 
+### Config file
+
+`~/.dartctlrc` (or `$DARTCTLRC`, or `--rc FILE`) holds defaults so plain
+`dartctl compute list` just works. It must be mode 600 and owned by you, like a
+token file; anything else is refused. One `key = value` per line, `#` comments:
+
+```ini
+token_file = ~/.config/dartctl/token   # or: api_key = dnt_...
+api = https://api.dartnode.net/v1
+json = false
+monitor_config = ~/.config/dartctl/monitor.json   # used when --config is omitted
+```
+
+Unknown or repeated keys are errors. `--token-file`, `$DARTNODE_TOKEN`,
+`$DARTCTL_TOKEN_FILE`, `--api` and `--json` override the file; `--no-rc` skips
+it. `dartctl config` prints the effective settings and where the token came
+from, showing the token only as a SHA-256 fingerprint.
+
 ## CLI
 
 ```sh
