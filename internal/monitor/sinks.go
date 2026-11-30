@@ -28,12 +28,21 @@ type Sink interface {
 // SinkConfig selects and configures one sink. Credentials (webhook URLs,
 // tokens) always come from files, never from the config itself.
 type SinkConfig struct {
-	Type        string `json:"type"` // stdout, webhook, slack, discord, matrix
+	Type        string `json:"type"` // stdout, webhook, slack, discord, matrix, email
 	URLFile     string `json:"url_file,omitempty"`
 	Homeserver  string `json:"homeserver,omitempty"`
 	RoomID      string `json:"room_id,omitempty"`
 	TokenFile   string `json:"token_file,omitempty"`
 	MinSeverity string `json:"min_severity,omitempty"`
+
+	// email
+	SMTPHost     string   `json:"smtp_host,omitempty"`
+	SMTPPort     int      `json:"smtp_port,omitempty"` // default 587 (starttls), 465 (implicit), 25 (none)
+	TLS          string   `json:"tls,omitempty"`       // starttls (default), implicit, none (loopback only)
+	From         string   `json:"from,omitempty"`
+	To           []string `json:"to,omitempty"`
+	Username     string   `json:"username,omitempty"`
+	PasswordFile string   `json:"password_file,omitempty"`
 }
 
 var sinkHTTP = &http.Client{
@@ -75,6 +84,9 @@ func BuildSink(c SinkConfig) (Sink, Severity, error) {
 			return nil, 0, fmt.Errorf("matrix sink: %w", err)
 		}
 		return matrixSink{homeserver: hs.String(), room: c.RoomID, token: tok}, min, nil
+	case "email":
+		sk, err := buildEmailSink(c)
+		return sk, min, err
 	}
 	return nil, 0, fmt.Errorf("unknown sink type %q", c.Type)
 }

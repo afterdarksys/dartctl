@@ -3,13 +3,18 @@
 package monitor
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"syscall"
 )
 
 func lockFile(f *os.File) error {
-	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+		return ErrStoreBusy
+	}
+	return err
 }
 
 func ownedByMe(info os.FileInfo) error {

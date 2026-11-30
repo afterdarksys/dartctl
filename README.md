@@ -61,6 +61,9 @@ token_file = ~/.config/dartctl/token   # or: api_key = dnt_...
 api = https://api.dartnode.net/v1
 json = false
 monitor_config = ~/.config/dartctl/monitor.json   # used when --config is omitted
+
+alias.apps = 28075                                  # dartctl power apps on --wait
+check.authentik = https://auth.example.com/-/health/ready/   # shown by dartctl status
 ```
 
 Unknown or repeated keys are errors. `--token-file`, `$DARTNODE_TOKEN`,
@@ -71,6 +74,7 @@ from, showing the token only as a SHA-256 fingerprint.
 ## CLI
 
 ```sh
+dartctl status                     # every instance + rc health checks; exit 3 if anything is wrong
 dartctl compute list
 dartctl compute get 123
 dartctl ips list
@@ -100,6 +104,24 @@ dartctl deploy create   --plan 1 --region us-dal --hostname n1 --os 1 --os-versi
 
 Without `--yes`, `deploy create` prints the price estimate and stops.
 
+Anywhere an instance id is taken you can give an rc alias, the full hostname,
+or its first label when that is unique (`apps` for `apps.example.com`).
+Terminated records are ignored. An ambiguous name, including two live
+instances with the same hostname, is an error, never a guess: use the id. Destructive changes still need
+`--confirm` with the full hostname, even when the instance is named by alias.
+
+`power ... --wait` polls until DartNode reports the new power state (every 5
+seconds, up to `--timeout`, default 5m) and fails if it never does. DartNode
+can accept a power action and not carry it out; `--wait` turns that into an
+error instead of silence. For `reboot-hard` it only reports success after
+seeing the instance leave `running` and come back, so a reboot too fast to
+observe is reported as unconfirmed rather than assumed:
+
+```sh
+dartctl power apps on --yes --wait
+dartctl power apps reboot-hard --yes --confirm apps.example.com --wait --timeout 10m
+```
+
 ## Monitoring
 
 `dartctl monitor serve --config monitor.json` runs two things.
@@ -125,6 +147,17 @@ holds:
 - the monitored webhook was disabled or deleted. Set `expect.webhook_url` (or
   `webhook_id`). DartNode disables a webhook after 10 failed deliveries, so
   this check is what notices.
+- an instance changed size. Pin sizes in `expect.specs` (`{"web-1":
+  {"cpu": 12, "ram_gb": 64, "disk_gb": 500}}`; only the fields given are
+  compared), or set `expect.track_specs` to record each instance's size the
+  first time it is seen. A shrink is critical, growth a warning. A tracked
+  change stays open until `dartctl monitor accept-specs` adopts the new sizes
+  (while `monitor serve` holds the state_dir, it leaves a request that serve
+  applies on its next pass). Terminated records are not judged.
+- an HTTP health check in `expect.checks` (`[{"name": "authentik", "url":
+  "https://..."}]`) fails: https only, redirects count as an answer and are
+  not followed, 200-399 is healthy, 10-second timeout. A query string is
+  shown as `?…` in output and alerts, in case it carries a credential.
 
 It alerts on change: new, worse, and resolved findings. Open critical findings
 are re-sent daily. When part of the API cannot be read, the findings in that
@@ -148,6 +181,13 @@ Credentials are always read from files:
 | `discord` | Discord webhook | `url_file` |
 | `webhook` | any HTTPS endpoint, as the alert JSON | `url_file` |
 | `matrix` | a Matrix room, as an `m.notice` | `homeserver`, `room_id`, `token_file` |
+| `email` | SMTP, plain-text mail | `smtp_host`, `from`, `to`; optional `username` + `password_file` |
+
+The email sink never sends in cleartext: `tls` is `starttls` (default, port
+587, refuses a server that does not offer STARTTLS), `implicit` (port 465), or
+`none`, which is accepted only for a relay on localhost. Certificates are
+verified. Addresses are parsed strictly and alert text is stripped of control
+characters, so it cannot add headers or recipients.
 
 Each sink takes `min_severity`: `info`, `warning` (default) or `critical`.
 `dartctl monitor test-alert --config monitor.json` sends a test to every sink.

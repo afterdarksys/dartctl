@@ -39,6 +39,10 @@ const (
 	QuarantineAfter = 24 * time.Hour
 )
 
+// ErrStoreBusy means another dartctl process (usually monitor serve) holds the
+// state_dir lock.
+var ErrStoreBusy = errors.New("in use by another dartctl process")
+
 // OpenStore creates or opens dir. It refuses an existing directory owned by
 // another user (a mistyped state_dir must not chmod a system directory) and
 // takes an exclusive lock, so two dartctl processes never share one store.
@@ -65,7 +69,10 @@ func OpenStore(dir string) (*Store, error) {
 	}
 	if err := lockFile(lock); err != nil {
 		lock.Close()
-		return nil, fmt.Errorf("state_dir %s is in use by another dartctl process (%v)", dir, err)
+		if errors.Is(err, ErrStoreBusy) {
+			return nil, fmt.Errorf("state_dir %s is %w", dir, ErrStoreBusy)
+		}
+		return nil, fmt.Errorf("state_dir %s: cannot lock: %w", dir, err)
 	}
 	return &Store{dir: dir, lock: lock}, nil
 }
@@ -238,6 +245,54 @@ func (s *Store) Findings() (map[string]Finding, error) {
 	defer s.mu.Unlock()
 	f := map[string]Finding{}
 	return f, s.readJSON("findings.json", &f)
+}
+
+// Specs returns the recorded instance sizes (TrackSpecs).
+func (s *Store) Specs() (map[string]Spec, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := map[string]Spec{}
+	if err := s.readJSON("specs.json", &m); err != nil {
+		return nil, err
+	}
+	if m == nil { // a file holding null
+		m = map[string]Spec{}
+	}
+	return m, nil
+}
+
+const acceptRequest = "accept-specs.request"
+
+// RequestAcceptSpecs asks the process holding dir (monitor serve) to adopt
+// the current instance sizes on its next pass. It does not take the lock.
+func RequestAcceptSpecs(dir string) error {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if err := ownedByMe(info); err != nil {
+		return fmt.Errorf("state_dir %s: %w", dir, err)
+	}
+	return atomicWrite(filepath.Join(dir, acceptRequest), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"))
+}
+
+func (s *Store) acceptRequested() bool {
+	_, err := os.Stat(filepath.Join(s.dir, acceptRequest))
+	return err == nil
+}
+
+func (s *Store) clearAcceptRequest() error {
+	err := os.Remove(filepath.Join(s.dir, acceptRequest))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func (s *Store) SaveSpecs(m map[string]Spec) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeJSON("specs.json", m)
 }
 
 func (s *Store) SaveFindings(f map[string]Finding) error {
