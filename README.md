@@ -182,6 +182,12 @@ Credentials are always read from files:
 | `webhook` | any HTTPS endpoint, as the alert JSON | `url_file` |
 | `matrix` | a Matrix room, as an `m.notice` | `homeserver`, `room_id`, `token_file` |
 | `email` | SMTP, plain-text mail | `smtp_host`, `from`, `to`; optional `username` + `password_file` |
+| `ntfy` | push notification via ntfy.sh or self-hosted ntfy | `url_file` (`https://<server>/<topic>`); optional `token_file` |
+
+On a public ntfy server the topic name is the only secret: use a long random
+one, keep the URL in a mode-600 `url_file`, and subscribe to it in the ntfy
+app. Critical alerts go out at priority 5 (urgent), warnings at 4, info at 3
+and resolved notices at 2.
 
 The email sink never sends in cleartext: `tls` is `starttls` (default, port
 587, refuses a server that does not offer STARTTLS), `implicit` (port 465), or
