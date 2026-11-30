@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"github.com/afterdarksys/dartctl/internal/api"
 	"github.com/afterdarksys/dartctl/internal/secretfile"
@@ -32,6 +33,7 @@ Usage: dartctl [global flags] <command> [arguments] [flags]
 Read:
   account                               account profile
   compute list [--status S]             instances (status: active, suspended, pending, terminated)
+  status                                every instance's power state + rc health checks; exit 3 on a problem
   compute get <id> | config <id>        one instance / its configuration
   ips list | get <ip>                   IP addresses and reverse DNS
   billing invoices [--open] | invoice <id> | balance | services
@@ -40,6 +42,7 @@ Read:
 
 Change (every change needs --yes; destructive ones also --confirm):
   power <id> on|shutdown|reboot-hard|off      off and reboot-hard need --confirm <hostname>
+                                              --wait [--timeout 5m]: poll until DartNode reports it
   hostname <id> <new-hostname>
   reinstall <id> --os <template-id>           wipes the disk; --confirm <hostname>
   reset-password <id>                         --confirm <hostname>
@@ -54,13 +57,31 @@ Monitor:
   monitor check --config FILE           one reconcile pass; exit 3 if a critical finding is open
   monitor serve --config FILE           webhook receiver + reconcile loop
   monitor test-alert --config FILE      send a test alert to every sink
+  monitor accept-specs --config FILE    adopt current instance sizes as the track_specs baseline
   monitor send-test --secret-file F --url URL [--event T]   signed sample delivery to your receiver
 
 Global flags (before the command):
   --token-file FILE   API token file (mode 600). Without it: $DARTNODE_TOKEN,
-                      then $DARTCTL_TOKEN_FILE, then ~/.config/dartctl/token
+                      then $DARTCTL_TOKEN_FILE, then the rc file, then
+                      ~/.config/dartctl/token
   --api URL           API base (default https://api.dartnode.net/v1)
   --json              print raw JSON
+  --rc FILE           rc file (default $DARTCTLRC, then ~/.dartctlrc)
+  --no-rc             ignore the rc file
+
+Config:
+  config                                show effective settings (token as a fingerprint only)
+
+The rc file (mode 600) holds defaults, one "key = value" per line, # comments:
+  api_key = dnt_...          or: token_file = ~/dartnode_api_token
+  api = https://api.dartnode.net/v1
+  json = false
+  monitor_config = ~/.config/dartctl/monitor.json   used when --config is omitted
+  alias.apps = 28075                                 then: dartctl power apps on --wait
+  check.authentik = https://adsas.id/-/health/ready/ shown by dartctl status
+Flags and environment variables override it.
+
+<id> is a numeric id, an rc alias, a full hostname, or its unique first label.
 
 The token is never accepted as a command-line argument.
 `
@@ -70,7 +91,11 @@ type env struct {
 	jsonOut   bool
 	tokenFile string
 	apiBase   string
+	rcFile    string
+	noRC      bool
+	rc        *rcConfig
 	getenv    func(string) string
+	pollEvery time.Duration // power --wait interval; 0 means 5s
 }
 
 // Main runs dartctl and returns the process exit code.
@@ -84,6 +109,15 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	if len(rest) == 0 || rest[0] == "help" || rest[0] == "-h" || rest[0] == "--help" {
 		fmt.Fprint(stdout, usage)
 		return 0
+	}
+	if rest[0] != "version" {
+		if err := e.loadRC(); err != nil {
+			fmt.Fprintln(stderr, "dartctl:", err)
+			return 2
+		}
+		if e.rc != nil && e.rc.json {
+			e.jsonOut = true
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -120,16 +154,23 @@ func (e *env) globals(args []string) ([]string, error) {
 		switch {
 		case a == "--json":
 			e.jsonOut = true
-		case a == "--token-file" || a == "--api":
+		case a == "--no-rc":
+			e.noRC = true
+		case a == "--token-file" || a == "--api" || a == "--rc":
 			if i+1 >= len(args) {
 				return nil, fmt.Errorf("%s needs a value", a)
 			}
-			if a == "--token-file" {
+			switch a {
+			case "--token-file":
 				e.tokenFile = args[i+1]
-			} else {
+			case "--api":
 				e.apiBase = args[i+1]
+			default:
+				e.rcFile = args[i+1]
 			}
 			i++
+		case strings.HasPrefix(a, "--rc="):
+			e.rcFile = strings.TrimPrefix(a, "--rc=")
 		case strings.HasPrefix(a, "--token-file="):
 			e.tokenFile = strings.TrimPrefix(a, "--token-file=")
 		case strings.HasPrefix(a, "--api="):
@@ -148,33 +189,50 @@ func (e *env) globals(args []string) ([]string, error) {
 	return nil, nil
 }
 
-// client resolves the token: --token-file, then $DARTNODE_TOKEN, then
-// $DARTCTL_TOKEN_FILE, then ~/.config/dartctl/token. An explicit flag always wins,
-// so a stray environment variable can never redirect a change to another
-// account.
+// token resolves the API token and names its source: --token-file, then
+// $DARTNODE_TOKEN, then $DARTCTL_TOKEN_FILE, then the rc file (api_key or
+// token_file), then ~/.config/dartctl/token. An explicit flag always wins, so
+// a stray environment variable or rc file can never redirect a change to
+// another account.
+func (e *env) token() (tok, source string, err error) {
+	if e.tokenFile != "" {
+		return e.readToken(e.tokenFile, "--token-file")
+	}
+	if t := strings.TrimSpace(e.getenv("DARTNODE_TOKEN")); t != "" {
+		return t, "$DARTNODE_TOKEN", nil
+	}
+	if p := e.getenv("DARTCTL_TOKEN_FILE"); p != "" {
+		return e.readToken(p, "$DARTCTL_TOKEN_FILE")
+	}
+	if e.rc != nil {
+		if e.rc.apiKey != "" {
+			return e.rc.apiKey, "rc api_key", nil
+		}
+		if e.rc.tokenFile != "" {
+			return e.readToken(e.rc.tokenFile, "rc token_file")
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", "", err
+	}
+	return e.readToken(filepath.Join(home, ".config", "dartctl", "token"), "~/.config/dartctl/token")
+}
+
+func (e *env) readToken(path, source string) (string, string, error) {
+	tok, err := secretfile.Read(path)
+	if err != nil {
+		return "", source, fmt.Errorf("API token (%s): %w", source, err)
+	}
+	return tok, source, nil
+}
+
 func (e *env) client() (*api.Client, error) {
-	var tok string
-	if e.tokenFile == "" {
-		tok = strings.TrimSpace(e.getenv("DARTNODE_TOKEN"))
+	tok, _, err := e.token()
+	if err != nil {
+		return nil, err
 	}
-	if tok == "" {
-		path := e.tokenFile
-		if path == "" {
-			path = e.getenv("DARTCTL_TOKEN_FILE")
-		}
-		if path == "" {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return nil, err
-			}
-			path = filepath.Join(home, ".config", "dartctl", "token")
-		}
-		var err error
-		if tok, err = secretfile.Read(path); err != nil {
-			return nil, fmt.Errorf("API token: %w", err)
-		}
-	}
-	return api.New(e.apiBase, tok)
+	return api.New(e.effectiveAPI(), tok)
 }
 
 // flags parses a subcommand's flags anywhere among its arguments.
@@ -234,6 +292,10 @@ func (e *env) run(ctx context.Context, cmd string, args []string) error {
 	case "version":
 		fmt.Fprintln(e.out, "dartctl", Version)
 		return nil
+	case "config":
+		return e.showConfig()
+	case "status":
+		return e.status(ctx)
 	case "account":
 		return e.raw(ctx, "/account", nil)
 	case "compute":
@@ -297,7 +359,7 @@ func (e *env) compute(ctx context.Context, args []string) error {
 		if err := f.need(1, "compute "+args[0]+" <id>"); err != nil {
 			return err
 		}
-		id, err := atoiArg(f.pos[0], "id")
+		id, err := e.resolveID(ctx, c, f.pos[0])
 		if err != nil {
 			return err
 		}
@@ -604,52 +666,63 @@ func (e *env) serviceChange(ctx context.Context, cmd string, args []string) erro
 	yes := f.fs.Bool("yes", false, "")
 	confirm := f.fs.String("confirm", "", "")
 	osID := f.fs.Int("os", 0, "")
+	wait := f.fs.Bool("wait", false, "")
+	timeout := f.fs.Duration("timeout", 5*time.Minute, "")
 	if err := f.parse(args); err != nil {
 		return err
 	}
 	if len(f.pos) == 0 {
 		return usagef("usage: dartctl %s <id> ...", cmd)
 	}
-	id, err := atoiArg(f.pos[0], "instance id")
-	if err != nil {
-		return err
+	if *wait && cmd != "power" {
+		return usagef("--wait applies to power only")
 	}
-	base := "/compute/" + strconv.Itoa(id)
-	var method, path string
+	if *wait && (*timeout < time.Second || *timeout > time.Hour) {
+		return usagef("--timeout must be between 1s and 1h")
+	}
+	var method, sub, waitFor string
 	var body any
 	destructive := false
 	switch cmd {
 	case "power":
 		if len(f.pos) != 2 {
-			return usagef("usage: dartctl power <id> on|shutdown|reboot-hard|off --yes")
+			return usagef("usage: dartctl power <id> on|shutdown|reboot-hard|off --yes [--wait]")
 		}
 		action := map[string]string{"on": "on", "shutdown": "shutdown", "off": "off", "reboot-hard": "reset", "reset": "reset"}[f.pos[1]]
 		if action == "" {
 			return usagef("power action must be on, shutdown, reboot-hard or off")
 		}
 		destructive = action == "off" || action == "reset"
-		method, path, body = "POST", base+"/power", map[string]string{"action": action}
+		waitFor = map[string]string{"on": "running", "reset": "running", "shutdown": "stopped", "off": "stopped"}[action]
+		method, sub, body = "POST", "/power", map[string]string{"action": action}
 	case "hostname":
 		if len(f.pos) != 2 || !validHostname(f.pos[1]) {
 			return usagef("usage: dartctl hostname <id> <new-hostname> --yes")
 		}
-		method, path, body = "PATCH", base+"/hostname", map[string]string{"hostname": f.pos[1]}
+		method, sub, body = "PATCH", "/hostname", map[string]string{"hostname": f.pos[1]}
 	case "reinstall":
 		if len(f.pos) != 1 || *osID <= 0 {
 			return usagef("usage: dartctl reinstall <id> --os <template-id> --yes --confirm <hostname>")
 		}
 		destructive = true
-		method, path, body = "POST", base+"/reinstall", map[string]int{"os": *osID}
+		method, sub, body = "POST", "/reinstall", map[string]int{"os": *osID}
 	case "reset-password":
 		destructive = true
-		method, path = "POST", base+"/reset-password"
+		method, sub = "POST", "/reset-password"
 	case "console":
-		method, path = "POST", base+"/console/vnc"
+		method, sub = "POST", "/console/vnc"
+	}
+	if n, err := strconv.Atoi(f.pos[0]); (err == nil && n <= 0) || (err != nil && !instanceNameRE.MatchString(f.pos[0])) {
+		return usagef("instance id must be a positive number, an rc alias or a hostname")
 	}
 	if !*yes {
-		return usagef("%s changes instance %d: review, then re-run with --yes", cmd, id)
+		return usagef("%s changes instance %s: review, then re-run with --yes", cmd, f.pos[0])
 	}
 	c, err := e.client()
+	if err != nil {
+		return err
+	}
+	id, err := e.resolveID(ctx, c, f.pos[0])
 	if err != nil {
 		return err
 	}
@@ -659,13 +732,19 @@ func (e *env) serviceChange(ctx context.Context, cmd string, args []string) erro
 		}
 	}
 	var data json.RawMessage
-	if err := c.Do(ctx, method, path, nil, body, &data); err != nil {
+	if err := c.Do(ctx, method, "/compute/"+strconv.Itoa(id)+sub, nil, body, &data); err != nil {
 		return err
 	}
 	if cmd == "console" {
 		fmt.Fprintln(e.errw, "note: this URL holds a live, short-lived console token; do not paste it anywhere")
 	}
-	return e.print(data, nil)
+	if err := e.print(data, nil); err != nil {
+		return err
+	}
+	if *wait {
+		return e.waitPower(ctx, c, id, waitFor, *timeout, f.pos[1] == "reboot-hard" || f.pos[1] == "reset")
+	}
+	return nil
 }
 
 func validHostname(h string) bool {

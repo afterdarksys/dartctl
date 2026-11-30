@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/afterdarksys/dartctl/internal/api"
+	"github.com/afterdarksys/dartctl/internal/probe"
 	"github.com/afterdarksys/dartctl/internal/secretfile"
 	"github.com/afterdarksys/dartctl/internal/webhook"
 )
@@ -59,6 +60,16 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if _, err := c.interval(); err != nil {
 		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, ch := range c.Expect.Checks {
+		if err := probe.Validate(ch); err != nil {
+			return nil, err
+		}
+		if seen[ch.Name] {
+			return nil, fmt.Errorf("check %s is listed twice", ch.Name)
+		}
+		seen[ch.Name] = true
 	}
 	return &c, nil
 }
@@ -110,11 +121,44 @@ func CheckOnce(ctx context.Context, c *Config, d *Dispatcher, st *Store, now tim
 	if err != nil {
 		return nil, err
 	}
-	current, unevaluated := Reconcile(ctx, client, c.Expect, now)
+	var baseline map[string]Spec
+	accept := false
+	if c.Expect.TrackSpecs {
+		if baseline, err = st.Specs(); err != nil {
+			return nil, err
+		}
+		// accept-specs while serve holds the lock: start the baseline over,
+		// so this pass records every current size and judges none.
+		if accept = st.acceptRequested(); accept {
+			baseline = map[string]Spec{}
+		}
+	}
+	current, unevaluated, observed := Reconcile(ctx, client, c.Expect, baseline, now)
 	// A pass cut short by shutdown says nothing about the account: never turn
 	// "cancelled" into findings or alerts.
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	// First sight of an instance records its size; a known one keeps its
+	// baseline, so a change stays open until accept-specs.
+	if c.Expect.TrackSpecs && observed != nil {
+		added := false
+		for h, sp := range observed {
+			if _, ok := baseline[h]; !ok {
+				baseline[h] = sp
+				added = true
+			}
+		}
+		if added || accept {
+			if err := st.SaveSpecs(baseline); err != nil {
+				return nil, err
+			}
+		}
+		if accept {
+			if err := st.clearAcceptRequest(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	prev, err := st.Findings()
 	if err != nil {
@@ -128,6 +172,29 @@ func CheckOnce(ctx context.Context, c *Config, d *Dispatcher, st *Store, now tim
 		}
 	}
 	return current, st.SaveFindings(next)
+}
+
+// AcceptSpecs records every instance's current size as the TrackSpecs
+// baseline and returns it.
+func AcceptSpecs(ctx context.Context, c *Config, st *Store) (map[string]Spec, error) {
+	client, err := c.Client()
+	if err != nil {
+		return nil, err
+	}
+	instances, err := client.Instances(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]Spec{}
+	for h, ins := range liveByHost(instances) {
+		if len(ins) == 1 { // a shared hostname has no single size to record
+			m[h] = SpecOf(ins[0])
+		}
+	}
+	if err := st.SaveSpecs(m); err != nil {
+		return nil, err
+	}
+	return m, st.clearAcceptRequest()
 }
 
 // Serve runs the webhook receiver (when configured) and the reconcile loop

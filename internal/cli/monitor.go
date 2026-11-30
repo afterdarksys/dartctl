@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
+	"text/tabwriter"
 	"time"
 
 	"github.com/afterdarksys/dartctl/internal/monitor"
@@ -20,7 +22,7 @@ import (
 
 func (e *env) monitor(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return usagef("usage: dartctl monitor check|serve|test-alert|send-test")
+		return usagef("usage: dartctl monitor check|serve|test-alert|accept-specs|send-test")
 	}
 	f := newFlags("monitor")
 	cfgPath := f.fs.String("config", "", "")
@@ -36,6 +38,9 @@ func (e *env) monitor(ctx context.Context, args []string) error {
 	if args[0] == "send-test" {
 		return e.sendTest(ctx, *secretFile, *target, *event)
 	}
+	if *cfgPath == "" && e.rc != nil {
+		*cfgPath = e.rc.monitorConfig
+	}
 	if *cfgPath == "" {
 		return usagef("usage: dartctl monitor %s --config FILE", args[0])
 	}
@@ -49,6 +54,41 @@ func (e *env) monitor(ctx context.Context, args []string) error {
 	}
 	d.Log = logf
 	switch args[0] {
+	case "accept-specs":
+		if !cfg.Expect.TrackSpecs {
+			return usagef("accept-specs needs \"track_specs\": true in %s (pinned expect.specs are edited in the config)", *cfgPath)
+		}
+		st, err := monitor.OpenStore(cfg.StateDir)
+		if errors.Is(err, monitor.ErrStoreBusy) {
+			// monitor serve owns the store: leave it a request instead.
+			if err := monitor.RequestAcceptSpecs(cfg.StateDir); err != nil {
+				return err
+			}
+			fmt.Fprintln(e.errw, "monitor serve is running; it will adopt the current sizes on its next reconcile pass")
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		specs, err := monitor.AcceptSpecs(ctx, cfg, st)
+		if err != nil {
+			return err
+		}
+		hosts := make([]string, 0, len(specs))
+		for h := range specs {
+			hosts = append(hosts, h)
+		}
+		sort.Strings(hosts)
+		err = e.print(specs, func(w *tabwriter.Writer) {
+			fmt.Fprintln(w, "HOSTNAME\tCPU\tRAM\tDISK")
+			for _, h := range hosts {
+				s := specs[h]
+				fmt.Fprintf(w, "%s\t%d\t%dG\t%dG\n", h, s.CPU, s.RAMGB, s.DiskGB)
+			}
+		})
+		fmt.Fprintln(e.errw, "baseline recorded in", cfg.StateDir)
+		return err
 	case "check":
 		st, err := monitor.OpenStore(cfg.StateDir)
 		if err != nil {
@@ -78,7 +118,7 @@ func (e *env) monitor(ctx context.Context, args []string) error {
 	case "test-alert":
 		return d.Send(ctx, monitor.Alert{Key: "test", Severity: monitor.Critical, Level: "critical", Title: "dartctl test alert", Detail: "If you can read this, alert delivery works.", Source: "test", Time: time.Now()})
 	}
-	return usagef("usage: dartctl monitor check|serve|test-alert|send-test")
+	return usagef("usage: dartctl monitor check|serve|test-alert|accept-specs|send-test")
 }
 
 var eventType = regexp.MustCompile(`^[a-z0-9_]+(\.[a-z0-9_]+){1,4}$`)

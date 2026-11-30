@@ -199,7 +199,7 @@ func TestReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 	min := 10.0
-	got, _ := Reconcile(context.Background(), c, Expect{Hosts: []string{"web-1", "db-1", "gone-1"}, AlertNewHosts: true, MinCredit: &min, WebhookID: 9}, time.Now())
+	got, _, _ := Reconcile(context.Background(), c, Expect{Hosts: []string{"web-1", "db-1", "gone-1"}, AlertNewHosts: true, MinCredit: &min, WebhookID: 9}, nil, time.Now())
 	keys := map[string]Severity{}
 	for _, a := range got {
 		keys[a.Key] = a.Severity
@@ -389,7 +389,7 @@ func TestReconcileWebhookByURL(t *testing.T) {
 	}))
 	defer srv.Close()
 	c, _ := api.New(srv.URL+"/v1", "dnt_webhook_url_test_token")
-	got, _ := Reconcile(context.Background(), c, Expect{WebhookURL: "https://a.example/h"}, time.Now())
+	got, _, _ := Reconcile(context.Background(), c, Expect{WebhookURL: "https://a.example/h"}, nil, time.Now())
 	keys := map[string]bool{}
 	for _, a := range got {
 		keys[a.Key] = true
@@ -397,7 +397,7 @@ func TestReconcileWebhookByURL(t *testing.T) {
 	if !keys["webhook:4:disabled"] || keys["webhook:missing"] {
 		t.Fatalf("got %v", keys)
 	}
-	got, _ = Reconcile(context.Background(), c, Expect{WebhookURL: "https://none.example/h"}, time.Now())
+	got, _, _ = Reconcile(context.Background(), c, Expect{WebhookURL: "https://none.example/h"}, nil, time.Now())
 	keys = map[string]bool{}
 	for _, a := range got {
 		keys[a.Key] = true
