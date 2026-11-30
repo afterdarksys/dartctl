@@ -28,7 +28,7 @@ type Sink interface {
 // SinkConfig selects and configures one sink. Credentials (webhook URLs,
 // tokens) always come from files, never from the config itself.
 type SinkConfig struct {
-	Type        string `json:"type"` // stdout, webhook, slack, discord, matrix, email
+	Type        string `json:"type"` // stdout, webhook, slack, discord, matrix, ntfy, email
 	URLFile     string `json:"url_file,omitempty"`
 	Homeserver  string `json:"homeserver,omitempty"`
 	RoomID      string `json:"room_id,omitempty"`
@@ -84,6 +84,9 @@ func BuildSink(c SinkConfig) (Sink, Severity, error) {
 			return nil, 0, fmt.Errorf("matrix sink: %w", err)
 		}
 		return matrixSink{homeserver: hs.String(), room: c.RoomID, token: tok}, min, nil
+	case "ntfy":
+		sk, err := buildNtfySink(c)
+		return sk, min, err
 	case "email":
 		sk, err := buildEmailSink(c)
 		return sk, min, err
